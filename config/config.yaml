@@ -14,6 +14,9 @@ gateway:
   # Safety ceiling for legacy complete-WAV prompt responses. GECX raw CHUNK
   # streaming preserves order without this playback delay.
   max_terminal_playback_seconds: 30
+  # gRPC only: WxCC no-input timer (InputSpeechTimers.no_input_timeout_msec)
+  # sent with every response that waits for caller input. 0 = no timeout.
+  no_input_timeout_msec: 0
 
 # Listener selection. Existing configurations without this section remain
 # gRPC-only. Use "both" for the local dual-protocol demo.

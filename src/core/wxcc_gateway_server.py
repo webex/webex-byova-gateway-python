@@ -76,6 +76,7 @@ class ConversationProcessor:
         vad_config: Optional[Dict[str, Any]] = None,
         max_terminal_playback_seconds: float = 30.0,
         transport: str = "grpc",
+        no_input_timeout_msec: int = 0,
     ):
         self.conversation_id = conversation_id
         self.virtual_agent_id = virtual_agent_id
@@ -90,6 +91,9 @@ class ConversationProcessor:
         self.max_terminal_playback_seconds = max(
             0.0, float(max_terminal_playback_seconds)
         )
+        # gRPC-only WxCC no-input timer (InputSpeechTimers field 4).
+        # 0 leaves the field unset, which WxCC treats as no timeout.
+        self.no_input_timeout_msec = max(0, int(no_input_timeout_msec or 0))
         self._stream_cancel_event = threading.Event()
         self._async_response_sink: Optional[Callable[[VoiceVAResponse], bool]] = None
         self._connector_response_sink: Optional[Callable[[Dict[str, Any]], bool]] = None
@@ -173,6 +177,13 @@ class ConversationProcessor:
             dtmf_config = default_dtmf_config
         self._apply_input_configuration(response, input_mode_name, dtmf_config)
 
+    def _grpc_speech_timers(self) -> InputSpeechTimers:
+        """Return the speech timers sent to WxCC on the gRPC transport."""
+        return InputSpeechTimers(
+            complete_timeout_msec=5000,
+            no_input_timeout_msec=self.no_input_timeout_msec,
+        )
+
     def _apply_input_configuration(
         self,
         response: VoiceVAResponse,
@@ -190,13 +201,10 @@ class ConversationProcessor:
                 termchar=DTMFDigits.Value(dtmf_config["termchar"]),
             )
         )
-        # The WebSocket schema reserves these gRPC speech completion timers.
-        # Its separate no_input_timeout_msec field does not exist in this proto
-        # and is added by the WebSocket wire adapter at the transport boundary.
+        # gRPC speech timers. The WebSocket transport keeps its own
+        # no_input_timeout_msec, added by the WebSocket wire adapter.
         if self.transport != "websocket":
-            input_config.speech_timers.CopyFrom(
-                InputSpeechTimers(complete_timeout_msec=5000)
-            )
+            input_config.speech_timers.CopyFrom(self._grpc_speech_timers())
         response.input_handling_config.CopyFrom(input_config)
 
     def set_stream_cancel_event(self, cancel_event: threading.Event) -> None:
@@ -1116,7 +1124,11 @@ class ConversationProcessor:
                                 inter_digit_timeout_msec=3000,
                                 termchar=DTMFDigits.DTMF_DIGIT_POUND,
                             ),
-                            speech_timers=InputSpeechTimers(complete_timeout_msec=5000),
+                            speech_timers=(
+                                self._grpc_speech_timers()
+                                if self.transport != "websocket"
+                                else InputSpeechTimers(complete_timeout_msec=5000)
+                            ),
                         )
                     )
                 else:
@@ -1515,6 +1527,7 @@ class WxCCGatewayServer(VoiceVirtualAgentServicer):
         request_queue_maxsize: int = 100,
         response_queue_maxsize: int = 100,
         conversation_registry: Optional[ConversationRegistry] = None,
+        no_input_timeout_msec: int = 0,
     ) -> None:
         """
         Initialize the WxCC Gateway Server.
@@ -1524,8 +1537,11 @@ class WxCCGatewayServer(VoiceVirtualAgentServicer):
             vad_config: Gateway-owned voice activity detection settings.
             request_queue_maxsize: Maximum caller requests buffered per stream.
             response_queue_maxsize: Maximum gateway responses buffered per stream.
+            no_input_timeout_msec: WxCC no-input timer sent in every gRPC
+                response that collects caller input (0 = no timeout).
         """
         self.router = router
+        self.no_input_timeout_msec = max(0, int(no_input_timeout_msec or 0))
         self.vad_config = vad_config or {}
         self.max_terminal_playback_seconds = max_terminal_playback_seconds
         self.request_queue_maxsize = self._positive_queue_size(
@@ -1889,6 +1905,7 @@ class WxCCGatewayServer(VoiceVirtualAgentServicer):
                                 self.router,
                                 self.vad_config,
                                 self.max_terminal_playback_seconds,
+                                no_input_timeout_msec=self.no_input_timeout_msec,
                             )
                             self.conversations[conversation_key] = processor
                             self.add_connection_event(
