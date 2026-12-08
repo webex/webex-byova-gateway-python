@@ -91,9 +91,7 @@ class ConversationProcessor:
         self.max_terminal_playback_seconds = max(
             0.0, float(max_terminal_playback_seconds)
         )
-        # gRPC-only WxCC no-input timer (InputSpeechTimers field 4).
-        # 0 leaves the field unset, which WxCC treats as no timeout.
-        self.no_input_timeout_msec = max(0, int(no_input_timeout_msec or 0))
+        self.no_input_timeout_msec = no_input_timeout_msec
         self._stream_cancel_event = threading.Event()
         self._async_response_sink: Optional[Callable[[VoiceVAResponse], bool]] = None
         self._connector_response_sink: Optional[Callable[[Dict[str, Any]], bool]] = None
@@ -177,12 +175,15 @@ class ConversationProcessor:
             dtmf_config = default_dtmf_config
         self._apply_input_configuration(response, input_mode_name, dtmf_config)
 
-    def _grpc_speech_timers(self) -> InputSpeechTimers:
-        """Return the speech timers sent to WxCC on the gRPC transport."""
-        return InputSpeechTimers(
-            complete_timeout_msec=5000,
-            no_input_timeout_msec=self.no_input_timeout_msec,
-        )
+    def _speech_timers(self, response: VoiceVAResponse) -> InputSpeechTimers:
+        """Build the speech timers, including the gRPC-only no-input value."""
+        timers = InputSpeechTimers(complete_timeout_msec=5000)
+        if self.transport == "grpc" and self.no_input_timeout_msec and not any(
+            event.event_type in (OutputEvent.TRANSFER_TO_AGENT, OutputEvent.SESSION_END)
+            for event in response.output_events
+        ):
+            timers.no_input_timeout_msec = self.no_input_timeout_msec
+        return timers
 
     def _apply_input_configuration(
         self,
@@ -204,7 +205,7 @@ class ConversationProcessor:
         # gRPC speech timers. The WebSocket transport keeps its own
         # no_input_timeout_msec, added by the WebSocket wire adapter.
         if self.transport != "websocket":
-            input_config.speech_timers.CopyFrom(self._grpc_speech_timers())
+            input_config.speech_timers.CopyFrom(self._speech_timers(response))
         response.input_handling_config.CopyFrom(input_config)
 
     def set_stream_cancel_event(self, cancel_event: threading.Event) -> None:
@@ -1124,11 +1125,7 @@ class ConversationProcessor:
                                 inter_digit_timeout_msec=3000,
                                 termchar=DTMFDigits.DTMF_DIGIT_POUND,
                             ),
-                            speech_timers=(
-                                self._grpc_speech_timers()
-                                if self.transport != "websocket"
-                                else InputSpeechTimers(complete_timeout_msec=5000)
-                            ),
+                            speech_timers=self._speech_timers(va_response),
                         )
                     )
                 else:
@@ -1537,11 +1534,17 @@ class WxCCGatewayServer(VoiceVirtualAgentServicer):
             vad_config: Gateway-owned voice activity detection settings.
             request_queue_maxsize: Maximum caller requests buffered per stream.
             response_queue_maxsize: Maximum gateway responses buffered per stream.
-            no_input_timeout_msec: WxCC no-input timer sent in every gRPC
-                response that collects caller input (0 = no timeout).
+            no_input_timeout_msec: WxCC no-input timer for gRPC responses
+                that collect caller input. Zero omits the timer.
         """
+        if type(no_input_timeout_msec) is not int or not (
+            0 <= no_input_timeout_msec <= 2_147_483_647
+        ):
+            raise ValueError(
+                "gateway.no_input_timeout_msec must be an integer between 0 and 2147483647"
+            )
         self.router = router
-        self.no_input_timeout_msec = max(0, int(no_input_timeout_msec or 0))
+        self.no_input_timeout_msec = no_input_timeout_msec
         self.vad_config = vad_config or {}
         self.max_terminal_playback_seconds = max_terminal_playback_seconds
         self.request_queue_maxsize = self._positive_queue_size(

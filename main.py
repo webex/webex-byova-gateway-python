@@ -454,9 +454,7 @@ def main():
                     gateway_config.get("response_queue_maxsize", 100)
                 ),
                 conversation_registry=registry,
-                no_input_timeout_msec=int(
-                    gateway_config.get("no_input_timeout_msec", 0)
-                ),
+                no_input_timeout_msec=gateway_config.get("no_input_timeout_msec", 0),
             )
             logger.info("WxCCGatewayServer created")
 
