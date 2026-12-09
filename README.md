@@ -210,6 +210,10 @@ The [documentation index](docs/README.md) provides additional component referenc
 The protocol definitions are in `proto/` and originate from the Webex Voice Virtual Agent
 schema.
 
+Set `gateway.no_input_timeout_msec` in `config/config.yaml` to send a no-input
+timeout in milliseconds with gRPC input collection responses. Use a positive
+integer up to `2147483647`. The default `0` omits the timer from the response.
+
 ### WebSocket
 
 - `/v1/va`: Long-lived JSON text socket for a full call.

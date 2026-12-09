@@ -1807,8 +1807,18 @@ class TestConversationProcessor:
         assert event.metadata["silence_duration"] == 5000
         assert event.metadata["buffer_size"] == 1024
 
-    def test_start_of_input_event_conversion(self, processor, mock_router, mock_audio_input):
+    @pytest.mark.parametrize("transport, expected_timeout", [("grpc", 4200), ("websocket", 0)])
+    def test_start_of_input_event_conversion(
+        self, mock_router, mock_audio_input, transport, expected_timeout
+    ):
         """Test that START_OF_INPUT events are properly converted to protobuf format."""
+        processor = ConversationProcessor(
+            "test_conv_123",
+            "test_agent_456",
+            mock_router,
+            transport=transport,
+            no_input_timeout_msec=4200,
+        )
         # Mock connector returning response with START_OF_INPUT event
         mock_response = {
             "message_type": "silence",
@@ -1831,6 +1841,9 @@ class TestConversationProcessor:
         # Verify response was processed
         assert len(responses) == 1
         response = responses[0]
+        timers = response.input_handling_config.speech_timers
+        assert timers.complete_timeout_msec == 5000
+        assert timers.no_input_timeout_msec == expected_timeout
         
         # Verify output events were converted
         assert len(response.output_events) == 1
@@ -1893,6 +1906,32 @@ class TestClientStreamEndCleanup:
             ),
         )
 
+    @pytest.mark.parametrize("timeout_msec", [0, 4200, 2_147_483_647])
+    def test_session_start_serializes_configured_no_input_timeout(self, timeout_msec):
+        router = MagicMock(spec=VirtualAgentRouter)
+        router.route_request.return_value = self._session_start_response()
+        context = MagicMock()
+        context.is_active.return_value = True
+        server = WxCCGatewayServer(router, no_input_timeout_msec=timeout_msec)
+
+        (response,) = server.ProcessCallerInput(
+            iter([self._session_start_request()]), context
+        )
+
+        wire_response = VoiceVAResponse.FromString(response.SerializeToString())
+        timers = wire_response.input_handling_config.speech_timers
+        assert timers.complete_timeout_msec == 5000
+        assert timers.no_input_timeout_msec == timeout_msec
+        assert (4 in {field.number for field, _ in timers.ListFields()}) == bool(
+            timeout_msec
+        )
+
+    @pytest.mark.parametrize("timeout_msec", [-1, 2_147_483_648, 4.5, True, "4200"])
+    def test_gateway_rejects_invalid_no_input_timeout(self, timeout_msec):
+        router = MagicMock(spec=VirtualAgentRouter)
+        with pytest.raises(ValueError, match=r"gateway\.no_input_timeout_msec"):
+            WxCCGatewayServer(router, no_input_timeout_msec=timeout_msec)
+
     @pytest.mark.parametrize(
         (
             "message_type",
@@ -1926,7 +1965,7 @@ class TestClientStreamEndCleanup:
         router.should_cleanup_on_client_stream_end.return_value = True
         context = MagicMock()
         context.is_active.return_value = True
-        server = WxCCGatewayServer(router)
+        server = WxCCGatewayServer(router, no_input_timeout_msec=4200)
 
         def requests():
             yield self._session_start_request()
@@ -1936,6 +1975,7 @@ class TestClientStreamEndCleanup:
 
         assert len(responses) == 1
         assert responses[0].output_events[0].event_type == expected_event_type
+        assert responses[0].input_handling_config.speech_timers.no_input_timeout_msec == 0
         terminal_events = [
             event
             for event in server.get_connection_events()
