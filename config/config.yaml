@@ -75,8 +75,13 @@ connectors:
     config:
       agent_id: "Local Playback"
       audio_base_path: "audio"
+      echo_caller_audio: false
+      custom_event_demo: false
       audio_files:
         welcome: "welcome.wav"
+        no_input: "no-input.wav"
+        lookup_found: "lookup-found.wav"
+        lookup_unavailable: "lookup-unavailable.wav"
         transfer: "transferring.wav"
         goodbye: "goodbye.wav"
         error: "error.wav"

@@ -20,13 +20,15 @@ During a call, the connector follows this fixed behavior:
 | Caller action | Connector behavior |
 | --- | --- |
 | Call enters the Virtual Agent V2 activity | Plays `welcome.wav` |
-| Caller speaks | Accepts the audio but does not interpret or answer it |
+| Caller speaks | Accepts audio. The optional echo mode plays the detected utterance back. |
+| Webex sends `NO_INPUT` | Plays `no-input.wav` and lets the caller try again |
 | Caller presses **5** | Plays `transferring.wav` and sends an agent-transfer event |
 | Caller presses **6** | Plays `goodbye.wav` and sends a conversation-end event |
+| Caller presses **7** with the custom-event demo enabled | Sends a synthetic lookup request to the flow |
 | Caller presses another key | Continues waiting for input without a response |
 
-The connector disables barge-in for its prerecorded prompts. It can optionally
-record caller audio for development diagnostics.
+The welcome and retry prompts allow barge-in. Caller recording is a separate
+option for development diagnostics.
 
 ## Prerequisites
 
@@ -58,6 +60,10 @@ first test.
 - **`agent_id`**: Display name for the local agent (default: `Local Playback`)
 - **`audio_base_path`**: Directory containing prompt files (default: `audio`)
 - **`audio_files`**: File names for the supported prompt roles
+- **`echo_caller_audio`**: Play up to 10 seconds of each detected utterance back
+  to the same conversation. The echo uses memory only and is disabled by default.
+- **`custom_event_demo`**: Enable the synthetic lookup on DTMF **7** (default:
+  `false`). Use a sandbox flow configured to return a result.
 - **`record_caller_audio`**: Save caller audio for diagnostics (default: `false`)
 - **`audio_recording.output_dir`**: Destination for caller recordings (default:
   `logs`)
@@ -85,23 +91,37 @@ connectors:
     config:
       agent_id: "Local Playback"
       audio_base_path: "audio"
+      echo_caller_audio: false
+      custom_event_demo: false
       record_caller_audio: false
       audio_files:
         welcome: "welcome.wav"
+        no_input: "no-input.wav"
+        lookup_found: "lookup-found.wav"
+        lookup_unavailable: "lookup-unavailable.wav"
         transfer: "transferring.wav"
         goodbye: "goodbye.wav"
         error: "error.wav"
         default: "default_response.wav"
 ```
 
-The current scripted call path actively plays the `welcome`, `transfer`, and
-`goodbye` files. The `error` and `default` mappings are available for extending
-the example but are not played during its normal DTMF-driven flow.
+The `error` and `default` mappings are available when extending the example.
 
 You can remove other connector entries while evaluating the local connector.
 This avoids unrelated vendor credential or discovery errors in the startup logs.
 Local Audio declares both gateway protocols by default. Use an explicit
 single-value `supported_transports` list when demonstrating only one protocol.
+
+## Custom Event Round Trip
+
+With `custom_event_demo: true`, DTMF **7** sends a `CUSTOM_EVENT` named
+`local_audio_lookup_requested` with metadata `{"lookup": "demo"}`.
+Configure the sandbox flow to return a `CUSTOM_EVENT` named
+`local_audio_lookup_result` to the same BYOVA conversation. Set the input
+parameters to `{"status": "found"}` or `{"status": "unavailable"}`.
+The connector plays the corresponding prompt and consumes the pending request.
+Use synthetic status values for both paths. The sample has no dependency on an
+external lookup service.
 
 ## Audio Files
 

@@ -6,13 +6,47 @@ It's useful for testing and development purposes.
 """
 
 import logging
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional
+
+from src.generated.byova_common_pb2 import DTMFDigits, EventInput
+from src.generated.voicevirtualagent_pb2 import VoiceInput
 
 from ..utils.audio_buffer import AudioBuffer
 from ..utils.audio_recorder import AudioRecorder
 from ..utils.audio_utils import AudioConverter
+from ..utils.telephony_audio import G711MulawOutputConverter, mulaw_to_linear16
 from .i_vendor_connector import EventTypes, IVendorConnector
+
+_ECHO_PREROLL_BYTES = 4_000
+_ECHO_MAX_BYTES = 80_000
+_LOOKUP_REQUEST = "local_audio_lookup_requested"
+_LOOKUP_RESULT = "local_audio_lookup_result"
+_LOOKUP_PROMPTS = {
+    "found": ("lookup_found", "lookup-found.wav", "The sample lookup succeeded."),
+    "unavailable": (
+        "lookup_unavailable", "lookup-unavailable.wav", "The sample lookup is unavailable."
+    ),
+}
+
+
+@dataclass
+class _DiagnosticSession:
+    """In-memory state belonging to one organization and conversation."""
+
+    audio: bytearray = field(default_factory=bytearray)
+    speaking: bool = False
+    converter: G711MulawOutputConverter | None = None
+    source_format: tuple[int, int] | None = None
+    lookup_pending: bool = False
+
+    def reset_audio(self) -> None:
+        """Discard this turn while keeping the diagnostic session."""
+        self.audio.clear()
+        self.speaking = False
+        self.converter = None
+        self.source_format = None
 
 
 class LocalAudioConnector(IVendorConnector):
@@ -51,6 +85,9 @@ class LocalAudioConnector(IVendorConnector):
         # Audio recording configuration
         self.record_caller_audio = config.get("record_caller_audio", False)
         self.audio_recorders = {}  # Dictionary to store audio recorders by conversation ID
+        self.echo_caller_audio = config.get("echo_caller_audio") is True
+        self.custom_event_demo = config.get("custom_event_demo") is True
+        self._diagnostic_sessions: dict[tuple[str, str], _DiagnosticSession] = {}
 
         # Get audio recording configuration
         self.audio_recording_config = config.get("audio_recording", {})
@@ -91,6 +128,14 @@ class LocalAudioConnector(IVendorConnector):
         """Stream prompts as headerless chunks with config on the first frame."""
         return "raw_chunk"
 
+    def should_cleanup_on_client_stream_end(self) -> bool:
+        """Release diagnostic state after a cancelled or failed gRPC stream."""
+        return self.echo_caller_audio or self.custom_event_demo
+
+    def should_coalesce_speech_end_with_response(self) -> bool:
+        """Keep the audio reply open after the end-of-input event."""
+        return self.echo_caller_audio
+
     def get_input_mode(self, transport: str) -> str:
         """Accept voice and DTMF on both gateway transports."""
         del transport
@@ -120,6 +165,10 @@ class LocalAudioConnector(IVendorConnector):
             Dictionary containing welcome message and audio file
         """
         self.logger.info(f"Starting conversation {conversation_id}")
+
+        if self.echo_caller_audio or self.custom_event_demo:
+            key = (request_data.get("customer_org_id", ""), conversation_id)
+            self._diagnostic_sessions[key] = _DiagnosticSession()
 
         # Initialize audio recorder for this conversation if recording is enabled
         if self.record_caller_audio:
@@ -185,7 +234,7 @@ class LocalAudioConnector(IVendorConnector):
 
         # Handle event input
         if message_data.get("input_type") == "event":
-            response = self.handle_event(conversation_id, message_data, self.logger)
+            response = self._handle_local_event(conversation_id, message_data)
             if response is not None:
                 yield response
             return
@@ -213,6 +262,21 @@ class LocalAudioConnector(IVendorConnector):
         """
         dtmf_data = message_data.get("dtmf_data", {})
         dtmf_events = dtmf_data.get("dtmf_events", [])
+        session = self._get_diagnostic_session(conversation_id, message_data)
+        if session is not None:
+            session.reset_audio()
+            if self.custom_event_demo and dtmf_events == [DTMFDigits.DTMF_DIGIT_SEVEN]:
+                if session.lookup_pending:
+                    return None
+                session.lookup_pending = True
+                return self.create_response(
+                    conversation_id=conversation_id,
+                    output_events=[
+                        self.create_output_event(
+                            EventTypes.CUSTOM_EVENT, _LOOKUP_REQUEST, {"lookup": "demo"}
+                        )
+                    ],
+                )
         if dtmf_events:
             self.logger.info(
                 "Received %d DTMF control digit(s) for conversation %s",
@@ -288,6 +352,116 @@ class LocalAudioConnector(IVendorConnector):
         )
         return None
 
+    def _get_diagnostic_session(
+        self, conversation_id: str, message_data: Dict[str, Any]
+    ) -> _DiagnosticSession | None:
+        """Look up diagnostic state without creating it for stray requests."""
+        return self._diagnostic_sessions.get(
+            (message_data.get("customer_org_id", ""), conversation_id)
+        )
+
+    def _diagnostic_prompt(
+        self, conversation_id: str, key: str, default_file: str, text: str
+    ) -> Dict[str, Any]:
+        """Load a diagnostic prompt using the existing transport audio format."""
+        audio_path = self.audio_base_path / self.audio_files.get(key, default_file)
+        try:
+            audio = self._convert_audio_to_wxcc_format(audio_path)
+        except (OSError, ValueError):
+            self.logger.warning("Local Audio prompt could not be loaded: %s", key)
+            audio = b""
+        return self.create_response(
+            conversation_id=conversation_id,
+            message_type="diagnostic_prompt",
+            audio_content=audio,
+            text=text,
+            barge_in_enabled=True,
+        )
+
+    def _handle_local_event(
+        self, conversation_id: str, message_data: Dict[str, Any]
+    ) -> Dict[str, Any] | None:
+        """Reprompt after silence and handle the optional synthetic lookup."""
+        event = message_data.get("event_data", {})
+        event_type = event.get("event_type")
+        session = self._get_diagnostic_session(conversation_id, message_data)
+        if event_type == EventInput.EventType.NO_INPUT:
+            if session is not None:
+                session.reset_audio()
+            return self._diagnostic_prompt(
+                conversation_id, "no_input", "no-input.wav",
+                "I didn't hear anything. Please try again.",
+            )
+        if event_type == EventInput.EventType.START_OF_DTMF and session is not None:
+            session.reset_audio()
+            return None
+        if event_type == EventInput.EventType.CUSTOM_EVENT and self.custom_event_demo:
+            if session is None or not session.lookup_pending or event.get("name") != _LOOKUP_RESULT:
+                return None
+            parameters = event.get("parameters", {})
+            status = parameters["status"] if "status" in parameters else None
+            prompt = _LOOKUP_PROMPTS.get(status) if isinstance(status, str) else None
+            if prompt is None:
+                return None
+            session.lookup_pending = False
+            return self._diagnostic_prompt(conversation_id, *prompt)
+        return self.handle_event(conversation_id, message_data, self.logger)
+
+    def _append_echo_audio(
+        self, session: _DiagnosticSession, audio: bytes, metadata: Dict[str, Any]
+    ) -> None:
+        """Keep bounded pre-roll and normalize the utterance to 8 kHz mu-law."""
+        encoding = metadata.get("encoding") or VoiceInput.VoiceEncoding.MULAW_FORMAT
+        sample_rate = metadata.get("sample_rate_hertz") or 8000
+        if sample_rate not in (8000, 16000) or encoding not in (
+            VoiceInput.VoiceEncoding.MULAW_FORMAT, VoiceInput.VoiceEncoding.LINEAR16_FORMAT
+        ):
+            return
+        if session.speaking and len(session.audio) >= _ECHO_MAX_BYTES:
+            return
+        mulaw_input = encoding == VoiceInput.VoiceEncoding.MULAW_FORMAT
+        source_format = (encoding, sample_rate)
+        if session.converter is None or session.source_format != source_format:
+            session.converter = G711MulawOutputConverter(
+                "MULAW" if mulaw_input and sample_rate == 8000 else "LINEAR16", sample_rate
+            )
+            session.source_format = source_format
+        if mulaw_input and sample_rate == 16000:
+            audio = mulaw_to_linear16(audio)
+        converted = session.converter.process(audio)
+        if session.speaking:
+            session.audio.extend(converted[: _ECHO_MAX_BYTES - len(session.audio)])
+        else:
+            session.audio.extend(converted)
+            del session.audio[:-_ECHO_PREROLL_BYTES]
+
+    def handle_speech_boundary(
+        self, conversation_id: str, message_data: Dict[str, Any]
+    ) -> Iterator[Dict[str, Any]]:
+        """Echo one detected utterance using the shared speech-boundary events."""
+        if not self.echo_caller_audio:
+            return
+        session = self._get_diagnostic_session(conversation_id, message_data)
+        kind = message_data.get("speech_boundary", {}).get("kind")
+        if kind == "speech_started":
+            if session is not None:
+                session.speaking = True
+            return
+        if kind != "speech_ended":
+            return
+        audio = bytes(session.audio) if session is not None and session.speaking else b""
+        if session is not None:
+            session.reset_audio()
+        if len(audio) < 100:
+            yield self.create_response(conversation_id=conversation_id)
+            return
+        yield self.create_response(
+            conversation_id=conversation_id,
+            message_type="audio_echo",
+            audio_content=self.audio_converter.pcm_to_wav(audio),
+            barge_in_enabled=True,
+        )
+
     def _handle_audio_input(self, conversation_id: str, message_data: Dict[str, Any]) -> Iterator[Optional[Dict[str, Any]]]:
         """
         Handle audio input for the local audio connector.
@@ -306,6 +480,13 @@ class LocalAudioConnector(IVendorConnector):
                 message_data["audio_data"], conversation_id
             )
 
+        if self.echo_caller_audio and message_data.get("audio_data"):
+            session = self._get_diagnostic_session(conversation_id, message_data)
+            if session is not None:
+                self._append_echo_audio(
+                    session, message_data["audio_data"], message_data.get("audio_metadata", {})
+                )
+
         # For local audio connector, we typically don't need to respond to audio input
         # unless it's for recording purposes. Return None to reduce unnecessary responses.
         self.logger.debug(f"Audio input received for conversation {conversation_id} - returning None (no response needed)")
@@ -322,6 +503,8 @@ class LocalAudioConnector(IVendorConnector):
             message_data: Optional message data for the conversation end (default: None)
         """
         self.logger.info(f"Ending conversation {conversation_id}")
+        key = ((message_data or {}).get("customer_org_id", ""), conversation_id)
+        self._diagnostic_sessions.pop(key, None)
 
         # Log message data if provided
         if message_data:

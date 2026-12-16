@@ -8,6 +8,7 @@ Webex Contact Center and the virtual agent connectors.
 import logging
 import math
 import queue
+import re
 import threading
 import time
 import uuid
@@ -49,6 +50,19 @@ from .conversation_registry import (
 from .health_service import HealthCheckService
 from .virtual_agent_router import VirtualAgentRouter
 
+_RPC_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
+
+
+def _get_upstream_rpc_id(context: Optional[grpc.ServicerContext]) -> Optional[str]:
+    """Read one bounded correlation token from optional gRPC metadata."""
+    metadata = context.invocation_metadata() if context is not None else ()
+    rpc_ids = [value for key, value in metadata or () if key == "x-rpc-id"]
+    if len(rpc_ids) == 1:
+        rpc_id = rpc_ids[0]
+        if isinstance(rpc_id, str) and _RPC_ID_PATTERN.fullmatch(rpc_id):
+            return rpc_id
+    return None
+
 
 class ConversationProcessor:
     """
@@ -77,8 +91,10 @@ class ConversationProcessor:
         max_terminal_playback_seconds: float = 30.0,
         transport: str = "grpc",
         no_input_timeout_msec: int = 0,
+        customer_org_id: str = "",
     ):
         self.conversation_id = conversation_id
+        self._connector_scope = ({"customer_org_id": customer_org_id} if customer_org_id else {})
         self.virtual_agent_id = virtual_agent_id
         self.router = router
         self.transport = transport
@@ -508,6 +524,7 @@ class ConversationProcessor:
             # Convert request to connector format
             message_data = {
                 "conversation_id": self.conversation_id,
+                **self._connector_scope,
                 "virtual_agent_id": self.virtual_agent_id,
                 "input_type": "conversation_start",
             }
@@ -594,6 +611,7 @@ class ConversationProcessor:
             # Convert request to connector format
             message_data = {
                 "conversation_id": self.conversation_id,
+                **self._connector_scope,
                 "virtual_agent_id": self.virtual_agent_id,
                 "input_type": "audio",
                 "audio_data": audio_input.caller_audio,
@@ -731,6 +749,7 @@ class ConversationProcessor:
 
         boundary_message_data = {
             "conversation_id": self.conversation_id,
+            **self._connector_scope,
             "virtual_agent_id": self.virtual_agent_id,
             "input_type": "speech_boundary",
             "speech_boundary": {"kind": signal.kind},
@@ -869,6 +888,7 @@ class ConversationProcessor:
             # Convert request to connector format
             message_data = {
                 "conversation_id": self.conversation_id,
+                **self._connector_scope,
                 "virtual_agent_id": self.virtual_agent_id,
                 "input_type": "dtmf",
                 "dtmf_data": {
@@ -928,10 +948,9 @@ class ConversationProcessor:
                 event_input.event_type, f"UNKNOWN({event_input.event_type})"
             )
             self.logger.debug(
-                f"Received event input for conversation {self.conversation_id}: "
-                f"event_type={event_type_name}, "
-                f"name='{event_input.name}', "
-                f"parameters={dict(event_input.parameters)}"
+                "Received event input for conversation %s: event_type=%s",
+                self.conversation_id,
+                event_type_name,
             )
 
             # Handle SESSION_START event explicitly
@@ -1013,6 +1032,7 @@ class ConversationProcessor:
             # Convert request to connector format
             message_data = {
                 "conversation_id": self.conversation_id,
+                **self._connector_scope,
                 "virtual_agent_id": self.virtual_agent_id,
                 "input_type": "event",
                 "event_data": {
@@ -1499,7 +1519,7 @@ class ConversationProcessor:
                 self.virtual_agent_id,
                 "end_conversation",
                 self.conversation_id,
-                message_data,
+                {**message_data, **self._connector_scope},
             )
         except Exception:
             # A failed provider termination is still a consumed cleanup attempt;
@@ -1752,6 +1772,8 @@ class WxCCGatewayServer(VoiceVirtualAgentServicer):
         processor = None
         conversation_key = None
         lease: Optional[ConversationLease] = None
+        stream_id = uuid.uuid4().hex
+        upstream_rpc_id = _get_upstream_rpc_id(context)
         stream_cancel_event = threading.Event()
         request_reader_done = threading.Event()
         request_processor_done = threading.Event()
@@ -1891,7 +1913,7 @@ class WxCCGatewayServer(VoiceVirtualAgentServicer):
                                 conversation_id=conversation_id,
                                 transport="grpc",
                                 agent_id=agent_id,
-                                connection_id=uuid.uuid4().hex,
+                                connection_id=stream_id,
                                 allow_transport_reconnect=True,
                             )
                         except ConversationConflictError:
@@ -1901,6 +1923,14 @@ class WxCCGatewayServer(VoiceVirtualAgentServicer):
                             )
                             return
 
+                        self.logger.info(
+                            "wxcc_rpc_started conversation_id=%r stream_id=%s "
+                            "upstream_rpc_id=%s",
+                            conversation_id,
+                            stream_id,
+                            upstream_rpc_id,
+                        )
+
                         if conversation_key not in self.conversations:
                             processor = ConversationProcessor(
                                 conversation_id,
@@ -1909,6 +1939,7 @@ class WxCCGatewayServer(VoiceVirtualAgentServicer):
                                 self.vad_config,
                                 self.max_terminal_playback_seconds,
                                 no_input_timeout_msec=self.no_input_timeout_msec,
+                                customer_org_id=customer_org_id,
                             )
                             self.conversations[conversation_key] = processor
                             self.add_connection_event(
@@ -2091,6 +2122,15 @@ class WxCCGatewayServer(VoiceVirtualAgentServicer):
                 processor.clear_async_response_sink(enqueue_response)
             if context and not context.is_active():
                 set_stream_end_reason("client_cancelled")
+            if lease is not None:
+                self.logger.info(
+                    "wxcc_rpc_finished conversation_id=%r stream_id=%s "
+                    "upstream_rpc_id=%s reason=%s",
+                    conversation_id,
+                    stream_id,
+                    upstream_rpc_id,
+                    state["stream_end_reason"],
+                )
 
             # WxCC normally half-closes one request RPC and reconnects with the
             # same conversation ID for subsequent caller input. Preserve the

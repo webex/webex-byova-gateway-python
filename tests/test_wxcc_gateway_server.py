@@ -7,6 +7,7 @@ and generator responses from connectors, as well as proper audio input processin
 
 import logging
 import threading
+from contextlib import closing
 from unittest.mock import MagicMock, patch
 
 import grpc
@@ -1905,6 +1906,52 @@ class TestClientStreamEndCleanup:
                 language_code="en-US",
             ),
         )
+
+    @pytest.mark.parametrize(
+        ("metadata", "upstream_rpc_id"),
+        [
+            ((("x-rpc-id", "upstream-123:turn.2"),), "upstream-123:turn.2"),
+            ((), None),
+            ((("x-rpc-id", ""),), None),
+            ((("x-rpc-id", "first\nforged-log"),), None),
+            ((("x-rpc-id", "a" * 129),), None),
+            ((("x-rpc-id", "first"), ("x-rpc-id", "second")), None),
+        ],
+    )
+    def test_rpc_logs_correlate_optional_metadata_with_gateway_stream(
+        self, metadata, upstream_rpc_id, caplog
+    ):
+        router = MagicMock(spec=VirtualAgentRouter)
+        router.route_request.return_value = self._session_start_response()
+        context = MagicMock(spec=grpc.ServicerContext)
+        context.is_active.return_value = True
+        context.invocation_metadata.return_value = metadata
+        server = WxCCGatewayServer(router)
+
+        request = self._session_start_request()
+        with caplog.at_level(logging.INFO), closing(
+            server.ProcessCallerInput(iter([request]), context)
+        ) as responses:
+            assert next(responses).response_type == VoiceVAResponse.ResponseType.FINAL
+            lease = server.conversation_registry.get(("", request.conversation_id))
+            assert lease is not None
+            assert lease.connection_id
+            assert lease.connection_id != upstream_rpc_id
+            assert list(responses) == []
+
+        correlation = (
+            f"conversation_id={request.conversation_id!r} "
+            f"stream_id={lease.connection_id} upstream_rpc_id={upstream_rpc_id}"
+        )
+        logs = [
+            record.getMessage()
+            for record in caplog.records
+            if record.getMessage().startswith("wxcc_rpc_")
+        ]
+        assert logs == [
+            f"wxcc_rpc_started {correlation}",
+            f"wxcc_rpc_finished {correlation} reason=client_half_close",
+        ]
 
     @pytest.mark.parametrize("timeout_msec", [0, 4200, 2_147_483_647])
     def test_session_start_serializes_configured_no_input_timeout(self, timeout_msec):
