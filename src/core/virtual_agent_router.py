@@ -419,7 +419,7 @@ class VirtualAgentRouter:
             AttributeError: If the method doesn't exist on the connector
         """
         self.logger.debug(
-            f"Routing request: agent_id={agent_id}, method={method}, args={args}, kwargs={kwargs}"
+            "Routing request: agent_id=%s, method=%s", agent_id, method
         )
 
         # Get the appropriate connector

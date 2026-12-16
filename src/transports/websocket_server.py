@@ -364,6 +364,7 @@ class WebSocketGatewayServer:
                 self.vad_config,
                 self.terminal_flush_timeout_seconds,
                 transport="websocket",
+                customer_org_id=lease.customer_org_id,
             )
             with self._processors_lock:
                 self._processors[lease.key] = processor

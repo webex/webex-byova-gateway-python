@@ -69,6 +69,9 @@ audio/
 
 ## Configuration
 
+The Local Audio diagnostic prompts `no-input.wav`, `lookup-found.wav`, and
+`lookup-unavailable.wav` are synthesized with Flite and shipped as 8 kHz mono PCM WAV.
+
 Audio files are configured in the main `config.yaml`:
 
 ```yaml
