@@ -12,6 +12,8 @@ from main import (
 from src.auth.jwt_validator import JWKSCache
 from src.core.datasource_lifecycle import DEFAULT_WEBSOCKET_SCHEMA_ID
 from src.core.transport_profiles import (
+    GRPC_SCHEMA_ID,
+    WEBSOCKET_SCHEMA_ID,
     enabled_transport_profiles,
     validate_transport_profiles,
 )
@@ -33,6 +35,13 @@ def test_enabled_transports(config, expected):
 def test_unknown_transport_mode_is_rejected():
     with pytest.raises(ValueError, match="grpc, websocket, both"):
         enabled_transports({"transports": {"mode": "other"}})
+
+
+def test_non_mapping_transport_config_is_rejected():
+    with pytest.raises(
+        ValueError, match="transports configuration must be a dictionary"
+    ):
+        enabled_transports({"transports": ["grpc", "websocket"]})
 
 
 def test_websocket_validator_uses_independent_schema_and_shared_cache():
@@ -108,6 +117,24 @@ def test_distinct_dual_datasource_auth_is_accepted():
     validate_transport_profiles(config, enabled_transport_profiles(config))
 
 
+@pytest.mark.parametrize(
+    ("field", "shared_value", "message"),
+    [
+        ("id", " example-datasource ", "distinct datasource IDs"),
+        ("id_env", " EXAMPLE_DATASOURCE_ID ", "distinct datasource ID environment"),
+    ],
+)
+def test_dual_datasources_cannot_share_identity(field, shared_value, message):
+    config = {
+        "transports": {"mode": "both"},
+        "data_source": {"enabled": True, field: shared_value.strip()},
+        "websocket_data_source": {"enabled": True, field: shared_value},
+    }
+
+    with pytest.raises(ValueError, match=message):
+        validate_transport_profiles(config, enabled_transport_profiles(config))
+
+
 def test_single_transport_does_not_validate_unused_profile():
     config = {
         "transports": {"mode": "grpc"},
@@ -124,8 +151,14 @@ def test_single_transport_does_not_validate_unused_profile():
     ("url", "message"),
     [
         ("https://gateway.example.com", "absolute wss URL"),
+        ("wss:///gateway.example.com", "absolute wss URL"),
         ("wss://gateway.example.com/v1/va", "without /v1/va"),
         ("wss://user@gateway.example.com", "without credentials"),
+        (
+            "wss://gateway.example.com?env=test",
+            "without credentials, query, or fragment",
+        ),
+        ("wss://gateway.example.com#test", "without credentials, query, or fragment"),
     ],
 )
 def test_websocket_profile_rejects_invalid_datasource_origin(url, message):
@@ -141,15 +174,24 @@ def test_websocket_profile_rejects_invalid_datasource_origin(url, message):
         validate_transport_profiles(config, enabled_transport_profiles(config))
 
 
-def test_websocket_profile_rejects_wrong_schema():
+@pytest.mark.parametrize(
+    ("section", "schema_field", "url_field"),
+    [
+        ("websocket_data_source", "schema_id", "url"),
+        ("websocket_jwt_validation", "datasource_schema_uuid", "datasource_url"),
+    ],
+)
+def test_websocket_profile_rejects_grpc_schema(section, schema_field, url_field):
     config = {
         "transports": {"mode": "websocket"},
-        "websocket_jwt_validation": {
+        section: {
             "enabled": True,
-            "datasource_url": "wss://gateway.example.com",
-            "datasource_schema_uuid": "5397013b-7920-4ffc-807c-e8a3e0a18f43",
+            url_field: "wss://gateway.example.com",
+            schema_field: GRPC_SCHEMA_ID,
         },
     }
 
-    with pytest.raises(ValueError, match="official WebSocket schema"):
+    with pytest.raises(
+        ValueError, match=rf"{section}\.{schema_field}.*{WEBSOCKET_SCHEMA_ID}"
+    ):
         validate_transport_profiles(config, enabled_transport_profiles(config))

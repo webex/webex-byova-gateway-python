@@ -1,7 +1,8 @@
-"""Socket-level tests for the BYOVA WebSocket transport."""
+"""Tests for the BYOVA WebSocket transport."""
 
 import asyncio
 import base64
+import json
 import logging
 import socket as socket_module
 import threading
@@ -9,11 +10,12 @@ import wave
 from concurrent.futures import Future
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 import aiohttp
 import pytest
 from aiohttp import WSMsgType, WSServerHandshakeError
-from aiohttp.test_utils import TestClient, TestServer
+from aiohttp.test_utils import TestClient, TestServer, make_mocked_request
 
 from src.auth.jwt_validator import AccessTokenException
 from src.core.conversation_registry import ConversationRegistry
@@ -511,6 +513,60 @@ def test_jwt_failure_is_rejected_before_websocket_upgrade():
             server.shutdown()
 
     asyncio.run(scenario())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("path", "handler_name"),
+    [
+        ("/v1/va", "handle_voice_agent"),
+        ("/v1/listVirtualAgents", "handle_list_virtual_agents"),
+    ],
+)
+async def test_local_dev_bypass_ignores_forged_loopback_forwarding_headers(
+    path: str, handler_name: str
+) -> None:
+    server = WebSocketGatewayServer(FakeRouter(), allow_unauthenticated_local_dev=True)
+    request = make_mocked_request(
+        "GET",
+        path,
+        headers={"Forwarded": "for=127.0.0.1", "X-Forwarded-For": "127.0.0.1"},
+    ).clone(remote="192.0.2.1")
+
+    try:
+        response = await getattr(server, handler_name)(request)
+    finally:
+        server.shutdown()
+
+    assert response.status == 403
+    assert json.loads(response.body) == {
+        "error": "local development authentication bypass is local-only"
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("path", "handler_name"),
+    [
+        ("/v1/va", "handle_voice_agent"),
+        ("/v1/listVirtualAgents", "handle_list_virtual_agents"),
+    ],
+)
+async def test_websocket_handlers_reject_missing_authorization_before_validation(
+    path: str, handler_name: str
+) -> None:
+    validator = Mock()
+    server = WebSocketGatewayServer(FakeRouter(), jwt_validator=validator)
+    request = make_mocked_request("GET", path)
+
+    try:
+        response = await getattr(server, handler_name)(request)
+    finally:
+        server.shutdown()
+
+    assert response.status == 401
+    assert json.loads(response.body) == {"error": "unauthorized"}
+    validator.validate_token.assert_not_called()
 
 
 @pytest.mark.parametrize(
